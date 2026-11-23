@@ -5,7 +5,9 @@ from __future__ import annotations
 import http.client
 import http.cookiejar
 import os
+import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,11 +36,68 @@ _REQUEST_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError, Va
 
 
 class FetchError(Exception):
-    """A request that did not produce a page. status is the HTTP status, or 0 if there was no answer."""
+    """A request that did not produce a page. status is the HTTP status, or 0 if there was no answer.
+    unreachable is True if the server could not be reached at all: its name is unknown, nothing
+    answers on its port, or the connection was not taken up in time."""
 
-    def __init__(self, message, status=0):
+    def __init__(self, message, status=0, unreachable=False):
         super().__init__(message)
         self.status = status
+        self.unreachable = unreachable
+
+
+class Cancelled(Exception):
+    """A download that was called off (see Cancel). Nothing of it is kept."""
+
+
+class Cancel:
+    """Lets one thread call off the downloads that other threads are running. A download that is
+    called off stops at its next piece and keeps nothing, and none is completed afterwards."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._partials = set()  # the working files of the downloads under way
+
+    def call_off(self):
+        with self._lock:
+            self._event.set()
+
+    @property
+    def called_off(self):
+        return self._event.is_set()
+
+    def wait(self, seconds):
+        """Wait, but raise Cancelled as soon as the downloads are called off."""
+        if self._event.wait(max(0.0, seconds)):
+            raise Cancelled()
+
+    def leftovers(self):
+        """The working files of downloads that have not yet stopped."""
+        with self._lock:
+            return set(self._partials)
+
+    def _begin(self, partial):
+        with self._lock:
+            if self._event.is_set():
+                raise Cancelled()
+            self._partials.add(partial)
+
+    def _check(self):
+        if self._event.is_set():
+            raise Cancelled()
+
+    def _complete(self, partial, destination):
+        # Under the lock: once call_off has returned, no download is completed any more
+        with self._lock:
+            self._partials.discard(partial)
+            if self._event.is_set():
+                raise Cancelled()
+            os.replace(partial, destination)
+
+    def _end(self, partial):
+        with self._lock:
+            self._partials.discard(partial)
 
 
 class SaveError(Exception):
@@ -97,6 +156,13 @@ def _reason(error):
         text = str(error) or error.__class__.__name__
     text = " ".join(text.split())
     return text if len(text) <= 200 else text[:200] + "..."
+
+
+def _unreachable(error):
+    """Whether a failed request did not reach the server at all."""
+    if not isinstance(error, urllib.error.URLError) or isinstance(error, urllib.error.HTTPError):
+        return False
+    return isinstance(error.reason, (socket.gaierror, socket.timeout, TimeoutError, ConnectionRefusedError))
 
 
 def _megabytes(size):
@@ -214,10 +280,11 @@ class Fetcher:
 
 
 def download(url, destination, user_agent=DEFAULT_USER_AGENT, verify_certificate=True, timeout=300,
-             max_bytes=MAX_DOWNLOAD_BYTES, max_seconds=MAX_DOWNLOAD_SECONDS):
+             max_bytes=MAX_DOWNLOAD_BYTES, max_seconds=MAX_DOWNLOAD_SECONDS, cancel=None):
     """Download one address to a file. Raises FetchError (and leaves no partial file) if it fails, if the
     server closes the connection before the whole file has arrived, if the file is larger than max_bytes
     or if it takes longer than max_seconds. Raises SaveError if the file cannot be written on this computer.
+    cancel, a Cancel, lets another thread call the download off: it then raises Cancelled.
 
     Target servers often have expired or self-signed certificates, so the caller can switch the
     certificate check off for them.
@@ -226,6 +293,8 @@ def download(url, destination, user_agent=DEFAULT_USER_AGENT, verify_certificate
     # (see links.safe_file_name), so it cannot be a file that was downloaded before
     folder, name = os.path.split(destination)
     partial = os.path.join(folder, ".part-" + name)
+    if cancel is not None:
+        cancel._check()
     try:
         url = plain_ascii(url.strip())
         if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
@@ -249,11 +318,15 @@ def download(url, destination, user_agent=DEFAULT_USER_AGENT, verify_certificate
             unpacker = zlib.decompressobj(16 + zlib.MAX_WBITS) if _is_gzip(response) else None
             received = written = 0
             started = time.monotonic()
+            if cancel is not None:
+                cancel._begin(partial)
             with _SavedFile(partial, destination) as target:
                 while True:
                     # read1 hands over what has arrived instead of waiting for a full block, so that the
                     # time limit is looked at even when a server sends a byte now and then
                     block = response.read1(1 << 16)
+                    if cancel is not None:
+                        cancel._check()
                     if not block:
                         break
                     if time.monotonic() - started > max_seconds:
@@ -270,24 +343,29 @@ def download(url, destination, user_agent=DEFAULT_USER_AGENT, verify_certificate
             if unpacker is not None and not unpacker.eof:
                 raise FetchError("the compressed file is cut off")
         try:
-            os.replace(partial, destination)
+            if cancel is None:
+                os.replace(partial, destination)
+            else:
+                cancel._complete(partial, destination)
         except OSError as error:
             raise SaveError("%s could not be written (%s)" % (destination, error))
     except urllib.error.HTTPError as error:
         reason, status = _reason(error), error.code
         error.close()
-        _remove(partial)
+        _remove(partial, cancel)
         raise FetchError(reason, status)
     except _REQUEST_ERRORS as error:
-        _remove(partial)
-        raise FetchError(_reason(error))
+        _remove(partial, cancel)
+        raise FetchError(_reason(error), unreachable=_unreachable(error))
     except BaseException:
-        _remove(partial)
+        _remove(partial, cancel)
         raise
 
 
-def _remove(path):
+def _remove(path, cancel=None):
     try:
         os.remove(path)
     except OSError:
         pass
+    if cancel is not None:
+        cancel._end(path)

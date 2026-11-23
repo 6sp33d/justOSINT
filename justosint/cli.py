@@ -6,11 +6,14 @@ import argparse
 import atexit
 import datetime
 import os
+import queue
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 
 try:
     import termios
@@ -18,7 +21,7 @@ except ImportError:  # Windows has no such thing, and no need of it
     termios = None
 
 from . import BANNER, NAME, __version__, exif, links, sources
-from .web import DEFAULT_USER_AGENT, PROGRAM_USER_AGENT, FetchError, Fetcher, SaveError, download
+from .web import DEFAULT_USER_AGENT, PROGRAM_USER_AGENT, Cancel, Cancelled, FetchError, Fetcher, SaveError, download
 
 SOURCES = ("archive", "bing", "duckduckgo")
 BROWSER_ENGINES = ("google", "bing", "duckduckgo")
@@ -395,73 +398,275 @@ def find_files(domain, file_types, http_sources, browser_engines, user_agent=Non
             interrupted = True
 
 
-def download_files(file_links, output_dir, user_agent=None, archive_copies=None, file_types=None):
-    """Download every link into output_dir. Returns (downloaded, failed, interrupted).
+# How many files are downloaded at the same time, unless --threads says otherwise
+DOWNLOAD_THREADS = 8
+# The Internet Archive's copies are asked for one at a time and at most one a second: the pace its staff
+# agreed to with the makers of the "wayback" library. It answers more with HTTP 429 ("too many requests").
+ARCHIVE_GAP = 1.0
+ARCHIVE_PAUSE = 60.0
+# After Ctrl+C, the seconds the downloads under way get to stop; then they are left, and their working files removed
+STOP_WAIT = 2.0
+
+
+class _ArchivePace:
+    """Keeps the requests for the Internet Archive's copies at its pace, across all download threads. When
+    it answers HTTP 429 all of them wait, the pace is halved, and the copy is asked for once more."""
+
+    def __init__(self, cancel, note):
+        self._cancel = cancel
+        self._note = note
+        self._lock = threading.Lock()
+        self._one_at_a_time = threading.Lock()
+        self._gap = ARCHIVE_GAP
+        self._next = 0.0
+        self._slowed = False
+
+    def fetch(self, get):
+        with self._one_at_a_time:
+            for attempt in (1, 2):
+                with self._lock:
+                    start = max(time.monotonic(), self._next)
+                    self._next = start + self._gap
+                self._cancel.wait(start - time.monotonic())
+                try:
+                    return get()
+                except FetchError as error:
+                    if error.status != 429 or attempt == 2:
+                        raise
+                    with self._lock:
+                        self._gap = min(self._gap * 2, 8 * ARCHIVE_GAP)
+                        self._next = max(self._next, time.monotonic() + ARCHIVE_PAUSE)
+                        said, self._slowed = self._slowed, True
+                    if not said:
+                        self._note("[!] The Internet Archive asks for fewer requests (HTTP 429). Its copies are fetched more slowly from now on.")
+
+
+def _file_names(file_links, output_dir, file_types):
+    """The name each link is saved under, given out in the order of the links: a name that is taken (in
+    the folder, or by an earlier link) gets a number. Names are told apart regardless of upper and lower
+    case, as the file systems of Windows and macOS do."""
+    taken, names = set(), []
+    for link in file_links:
+        name = links.safe_file_name(link, file_types)
+        candidate, number = name, 1
+        while candidate.casefold() in taken or os.path.exists(os.path.join(output_dir, candidate)):
+            base, extension = os.path.splitext(name)
+            candidate = "%s-%d%s" % (base, number, extension)
+            number += 1
+        taken.add(candidate.casefold())
+        names.append(candidate)
+    return names
+
+
+def _flag_ctrl_c(pressed):
+    """Let Ctrl+C set pressed instead of raising KeyboardInterrupt. Returns what listened to it before,
+    to be put back with _put_back_ctrl_c, or None if nothing was changed: Ctrl+C is not listened to
+    now, or this is not the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    listened = signal.getsignal(signal.SIGINT)
+    if not callable(listened):
+        return None
+    signal.signal(signal.SIGINT, lambda number, frame: pressed.set())
+    return listened
+
+
+def _put_back_ctrl_c(listened):
+    if listened is not None:
+        signal.signal(signal.SIGINT, listened)
+    return None
+
+
+def download_files(file_links, output_dir, user_agent=None, archive_copies=None, file_types=None, threads=1):
+    """Download every link into output_dir, threads of them at the same time. Returns (downloaded,
+    failed, interrupted).
 
     file_types are the wanted file types: every saved file gets a name that ends in one of them.
     interrupted is True if Ctrl+C ended the downloads early; the files saved by then are whole and are kept.
     """
     file_links = [link.strip() for link in file_links if link and link.strip()]
     file_types = file_types or links.DEFAULT_FILE_TYPES
+    archive_copies = archive_copies or {}
     if not file_links:
         log("[-] There are no files to download.")
         return 0, 0, False
 
     if not os.path.isdir(output_dir):
         os.makedirs(output_dir, exist_ok=True)
-    log("[*] Downloading %s to %s" % (counted(len(file_links)), os.path.abspath(output_dir)))
+    total = len(file_links)
+    workers = max(1, min(threads, total))
+    log("[*] Downloading %s to %s%s" % (counted(total), os.path.abspath(output_dir), " (%d at a time)" % workers if workers > 1 else ""))
 
-    downloaded = failed = 0
-    interrupted = False
-    try:
-        for link in file_links:
-            # When downloading files if a file has the same name a number is added to it
-            name = links.safe_file_name(link, file_types)
-            candidate, number = name, 1
-            while os.path.exists(os.path.join(output_dir, candidate)):
-                base, extension = os.path.splitext(name)
-                candidate = "%s-%d%s" % (base, number, extension)
-                number += 1
-            destination = os.path.join(output_dir, candidate)
+    # Only this thread prints. The download threads hand over what there is to say through results.
+    work, results = queue.Queue(), queue.Queue()
+    for index, (link, name) in enumerate(zip(file_links, _file_names(file_links, output_dir, file_types))):
+        work.put((index, link, os.path.join(output_dir, name)))
+    cancel = Cancel()
+    archive = _ArchivePace(cancel, lambda text: results.put(("note", text)))
+    unreachable = {}  # {host: why it could not be reached}
+    # What became of each download, kept by the download threads: Ctrl+C, which comes to the main
+    # thread, can cut the main thread short between two of its steps, but never them
+    outcomes = []
+    unreachable_lock = threading.Lock()
 
-            log("[*] Now Downloading %s" % link)
-            problem = None
+    def host_of(link):
+        try:
+            parts = urllib.parse.urlsplit(link)
+            return "%s:%s" % ((parts.hostname or "").lower(), parts.port or parts.scheme)
+        except ValueError:
+            return ""
+
+    def fetch(link, destination):
+        """Returns (from the Internet Archive, what went wrong with the site), or raises FetchError."""
+        host = host_of(link)
+        with unreachable_lock:
+            problem = unreachable.get(host)
+        if problem is None:
             try:
-                try:
-                    # Target servers often have expired or self-signed certificates, so certificate errors are
-                    # ignored for them - and only for them
-                    download(link, destination, user_agent or DEFAULT_USER_AGENT, verify_certificate=False)
-                except FetchError as error:
-                    problem = str(error)
+                # Target servers often have expired or self-signed certificates, so certificate errors are
+                # ignored for them - and only for them
+                download(link, destination, user_agent or DEFAULT_USER_AGENT, verify_certificate=False, cancel=cancel)
+                return False, None
+            except FetchError as error:
+                problem = str(error)
+                if error.unreachable and host:
+                    # Its other files are not asked for again: each would wait as long for nothing
+                    with unreachable_lock:
+                        first = host not in unreachable
+                        unreachable.setdefault(host, "%s could not be reached earlier" % urllib.parse.urlsplit(link).hostname)
+                    if first:
+                        results.put(("note", "[!] %s could not be reached (%s). Its other files are not asked for again; "
+                                     "the Internet Archive's copy is fetched where there is one." % (urllib.parse.urlsplit(link).hostname, problem)))
+        # A file that is gone from the site may still be in the Internet Archive
+        if link not in archive_copies:
+            raise FetchError(problem)
+        try:
+            archive.fetch(lambda: download(archive_copies[link], destination, user_agent or PROGRAM_USER_AGENT,
+                                           verify_certificate=True, cancel=cancel))
+        except FetchError as error:
+            raise FetchError("%s; the Internet Archive's copy: %s" % (problem, error))
+        return True, problem
 
-                # A file that is gone from the site may still be in the Internet Archive
-                if problem and archive_copies and link in archive_copies:
-                    log("[*] Not available from the site (%s). Trying the copy in the Internet Archive." % problem)
-                    time.sleep(1)
-                    try:
-                        download(archive_copies[link], destination, user_agent or PROGRAM_USER_AGENT, verify_certificate=True)
-                        problem = None
-                    except FetchError as error:
-                        problem = str(error)
+    def worker():
+        while not cancel.called_off:
+            try:
+                index, link, destination = work.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                from_archive, problem = fetch(link, destination)
+                outcomes.append("saved")
+                results.put(("saved", link, from_archive, problem))
+            except Cancelled:
+                results.put(("stopped", link))
+            except FetchError as error:
+                outcomes.append("failed")
+                results.put(("failed", link, str(error)))
             except SaveError as error:
+                # Every download stops: no other may begin before the main thread has seen this
+                cancel.call_off()
+                results.put(("unsaved", link, str(error)))
+            except KeyboardInterrupt:
+                # Only a test makes a download raise this; Ctrl+C itself comes to the main thread
+                cancel.call_off()
+                results.put(("ctrl-c", link))
+            except Exception as error:  # a fault in this program must not leave the main thread waiting
+                outcomes.append("failed")
+                results.put(("failed", link, "%s: %s" % (error.__class__.__name__, error)))
+
+    pool = [threading.Thread(target=worker, name="download-%d" % number, daemon=True) for number in range(workers)]
+    shown = 0
+    interrupted = unsaved = False
+    problem = None
+
+    def handle(item):
+        """Print what a download thread has to say."""
+        nonlocal shown
+        kind = item[0]
+        if kind == "note":
+            log(item[1])
+        elif kind in ("saved", "failed"):
+            shown += 1
+            if kind == "saved":
+                _, link, from_archive, why = item
+                log("[+] (%d/%d) Downloaded %s%s" % (shown, total, link, " from the Internet Archive (the site: %s)" % why if from_archive else ""))
+            else:
+                log("[!] (%d/%d) Could not download %s : %s" % (shown, total, item[1], item[2]))
+
+    def handle_waiting():
+        while True:
+            try:
+                item = results.get_nowait()
+            except queue.Empty:
+                return
+            handle(item)
+
+    # While the downloads run, Ctrl+C only raises a flag, which is looked at between two steps: raised
+    # in the middle of the wait for the download threads, KeyboardInterrupt could leave that wait broken
+    pressed = threading.Event()
+    listened = None
+    try:
+        listened = _flag_ctrl_c(pressed)
+        for thread in pool:
+            thread.start()
+        while True:
+            if pressed.is_set():
+                raise KeyboardInterrupt
+            try:
+                # With a time limit, so that the flag is looked at
+                item = results.get(timeout=0.2)
+            except queue.Empty:
+                if not any(thread.is_alive() for thread in pool) and results.empty():
+                    break
+                continue
+            if item[0] == "ctrl-c":
+                raise KeyboardInterrupt
+            if item[0] == "unsaved":
                 # This computer cannot store the file (disk full, folder not writable). The next file would
                 # fare no better, and neither the site nor the Internet Archive has anything to do with it.
-                left = len(file_links) - downloaded - failed
-                log("[!] %s. The downloads stop here: %s not downloaded." % (error, counted(left, verb=True)))
-                failed += left
+                cancel.call_off()
+                unsaved, problem = True, item[2]
                 break
-
-            if problem:
-                log("[!] Could not download %s : %s" % (link, problem))
-                failed += 1
-            else:
-                downloaded += 1
+            handle(item)
     except KeyboardInterrupt:
+        listened = _put_back_ctrl_c(listened)
         interrupted = True
         # The run only has to end now, and say what it did
         ctrl_c.unheard()
+        cancel.call_off()
+        # What had finished before comes first
+        handle_waiting()
         log()
         log("[!] Interrupted: the downloads stop here. What was downloaded so far is kept.")
+    finally:
+        _put_back_ctrl_c(listened)
+
+    if interrupted or unsaved:
+        # The downloads under way stop at their next piece. One that waits for a server that does not
+        # answer is left behind after a moment, and its working file is removed. Ctrl+C would cut
+        # this short, and is not listened to meanwhile.
+        ctrl_c.unheard()
+        deadline = time.monotonic() + STOP_WAIT
+        while any(thread.is_alive() for thread in pool) and time.monotonic() < deadline:
+            time.sleep(0.05)
+            handle_waiting()
+        handle_waiting()
+        for partial in cancel.leftovers():
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+        if not interrupted:
+            # The run goes on (to the metadata), and can be cut short there
+            ctrl_c.heard()
+    else:
+        handle_waiting()
+    done = list(outcomes)
+    downloaded, failed = done.count("saved"), done.count("failed")
+    if unsaved:
+        left = total - downloaded - failed
+        log("[!] %s. The downloads stop here: %s not downloaded." % (problem, counted(left, verb=True)))
+        failed += left
     log("%s Downloaded %s to %s (%d failed)." % ("[+]" if downloaded else "[-]", counted(downloaded), os.path.abspath(output_dir), failed))
     return downloaded, failed, interrupted
 
@@ -598,6 +803,11 @@ def build_parser():
     parser.add_argument("--list-out", metavar="FILE", default="", help="write the links that were found to FILE")
     parser.add_argument("--list-in", metavar="FILE", default="", help="skip searching and use the links in FILE (one per line)")
     parser.add_argument("--download", action="store_true", help="download the files without asking")
+    parser.add_argument(
+        "--threads", type=int, default=DOWNLOAD_THREADS, metavar="N",
+        help="how many files to download at the same time (default: %(default)s; the Internet Archive's copies "
+        "are always fetched one at a time)",
+    )
     parser.add_argument("--extract", action="store_true", help="extract metadata without asking")
     parser.add_argument("--csv", metavar="FILE", default="", help="when extracting, write all metadata (not just Author and Creator) to FILE")
     parser.add_argument(
@@ -680,6 +890,8 @@ def _run(argv):
         parser.error("the target domain is required: -d targetdomain.com (or a list of links: --list-in FILE)")
     if args.max_pages < 1:
         parser.error("--max-pages must be at least 1")
+    if not 1 <= args.threads <= 32:
+        parser.error("--threads must be between 1 and 32")
     if not 0 <= args.delay <= 3600:  # also turns away "nan" and "inf"
         parser.error("--delay must be between 0 and 3600 seconds")
     file_types = links.parse_file_types(args.types)
@@ -797,7 +1009,9 @@ def _download_and_extract(args, file_links, archive_copies, file_types, listed, 
 
     if args.download or ask_yes_no("Would you like to download all of the files discovered?"):
         try:
-            downloaded, failed, interrupted = download_files(file_links, output_dir, args.user_agent or None, archive_copies, file_types)
+            downloaded, failed, interrupted = download_files(
+                file_links, output_dir, args.user_agent or None, archive_copies, file_types, threads=args.threads
+            )
         except OSError as error:
             log("[!] The output directory %s cannot be used: %s" % (output_dir, error))
             if not listed:

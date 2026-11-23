@@ -58,7 +58,7 @@ The start and the end of a run look like this:
 [+] A total of 5 files were discovered on targetdomain.com.
 
 [+] The links were written to targetdomain.com-links.txt
-[*] Downloading 5 files to /home/you/targetdomain.com-files
+[*] Downloading 5 files to /home/you/targetdomain.com-files (5 at a time)
 ...
 [+] Downloaded 5 files to /home/you/targetdomain.com-files (0 failed).
 [*] Now extracting metadata from /home/you/targetdomain.com-files
@@ -168,6 +168,8 @@ The route Google itself offers for searching its index by program is Agent Searc
 - By default only the 'Author' and 'Creator' fields are shown, as these commonly hold usernames and software titles. `--csv FILE` (`-ExtractAllToCsv`) writes all metadata of all files to a CSV instead.
 - The values in that CSV come straight from the target's documents, and a spreadsheet program runs a cell that starts with `=`, `+`, `-` or `@` as a formula. justOSINT therefore puts an apostrophe in front of such a cell, which makes it plain text (plain numbers such as `-5` are left as they are). It does the same inside a value after a semicolon, a tab or a line break, because some spreadsheet programs start a new cell there.
 - The Python version does not keep a download that the server cuts off (the Internet Archive's copy is tried instead), downloads no file larger than 2 GB, and gives no download longer than 30 minutes.
+- The Python version downloads 8 files at a time (`--threads N` sets another number, up to 32), and prints a line with a count as each one ends. The copies from the Internet Archive are fetched one at a time and at most one a second, the pace its staff agreed with the makers of the [wayback](https://wayback.readthedocs.io/en/latest/release-history.html) library; if the Archive answers that there are too many requests (HTTP 429), justOSINT waits a minute and fetches its copies more slowly. A run in which most files have to come from the Archive is therefore still slow. The PowerShell version downloads one file at a time.
+- A server that cannot be reached at all (its name is unknown, nothing answers, or it does not take up the connection in time) is not asked again in the same run: its other files are fetched from the Internet Archive where there is a copy, without waiting for the server again.
 
 ### ExifTool
 
@@ -187,6 +189,7 @@ justOSINT looks for ExifTool next to `justOSINT.ps1` and on the PATH. It does no
 --list-out FILE       write the links that were found to FILE
 --list-in FILE        skip searching and use the links in FILE, one per line (no -d is needed with it)
 --download            download the files without asking
+--threads N           how many files to download at the same time (default: 8)
 --extract             extract metadata without asking
 --csv FILE            when extracting, write all metadata (not just Author and Creator) to FILE
 --user-agent          the User-Agent to send with plain web requests
