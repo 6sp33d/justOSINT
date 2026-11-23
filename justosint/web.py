@@ -37,8 +37,8 @@ _REQUEST_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError, Va
 
 class FetchError(Exception):
     """A request that did not produce a page. status is the HTTP status, or 0 if there was no answer.
-    unreachable is True if the server could not be reached at all: its name is unknown, nothing
-    answers on its port, or the connection was not taken up in time."""
+    unreachable is True if the server did not take up the connection before the time ran out: every
+    request to it would wait as long. Not for a server that answered with a redirect."""
 
     def __init__(self, message, status=0, unreachable=False):
         super().__init__(message)
@@ -158,11 +158,16 @@ def _reason(error):
     return text if len(text) <= 200 else text[:200] + "..."
 
 
-def _unreachable(error):
-    """Whether a failed request did not reach the server at all."""
+def _unreachable(error, request):
+    """Whether a failed request timed out before the server took up the connection. A name that is
+    not known or a refused connection fail at once, and cost nothing to try again; and a lookup that
+    fails can be a passing fault of the network."""
     if not isinstance(error, urllib.error.URLError) or isinstance(error, urllib.error.HTTPError):
         return False
-    return isinstance(error.reason, (socket.gaierror, socket.timeout, TimeoutError, ConnectionRefusedError))
+    # urllib notes on the request every redirect it follows: then the server of the link has answered
+    if getattr(request, "redirect_dict", None):
+        return False
+    return isinstance(error.reason, (socket.timeout, TimeoutError))
 
 
 def _megabytes(size):
@@ -295,6 +300,7 @@ def download(url, destination, user_agent=DEFAULT_USER_AGENT, verify_certificate
     partial = os.path.join(folder, ".part-" + name)
     if cancel is not None:
         cancel._check()
+    request = None
     try:
         url = plain_ascii(url.strip())
         if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
@@ -356,7 +362,7 @@ def download(url, destination, user_agent=DEFAULT_USER_AGENT, verify_certificate
         raise FetchError(reason, status)
     except _REQUEST_ERRORS as error:
         _remove(partial, cancel)
-        raise FetchError(_reason(error), unreachable=_unreachable(error))
+        raise FetchError(_reason(error), unreachable=_unreachable(error, request))
     except BaseException:
         _remove(partial, cancel)
         raise
