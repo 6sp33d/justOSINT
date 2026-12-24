@@ -444,8 +444,9 @@ class _ArchivePace:
 def _file_names(file_links, output_dir, file_types):
     """The name each link is saved under, given out in the order of the links: a name that is taken (in
     the folder, or by an earlier link) gets a number. Names are told apart regardless of upper and lower
-    case, as the file systems of Windows and macOS do."""
-    taken, names = set(), []
+    case, as the file systems of Windows and macOS do. The name of the CSV file for the metadata is
+    never given out: that file would overwrite the download."""
+    taken, names = {exif.CSV_NAME.casefold()}, []
     next_number = {}  # {name: the first number not yet tried for it}, so that many links of one name do not take long
     for link in file_links:
         name = links.safe_file_name(link, file_types)
@@ -684,43 +685,66 @@ def download_files(file_links, output_dir, user_agent=None, archive_copies=None,
     return downloaded, failed, interrupted
 
 
-def extract_metadata(folder, csv_path=None):
-    """Run ExifTool over a folder. Prints the 'Author' and 'Creator' values, or writes everything to a CSV.
+def extract_metadata(folder, csv_path=None, summary=None):
+    """Read the metadata of the files in a folder with ExifTool: print the 'Author' and 'Creator' values,
+    and save every field in a CSV file (csv_path, or exif.CSV_NAME in the folder).
 
-    Returns (whether it worked, a few words on what was extracted for the summary).
+    Adds the rows for what was done to summary, if one is given. Returns False if the metadata could not
+    be read or the CSV file not be written.
     """
+    summary = [] if summary is None else summary
     if not folder or not os.path.isdir(folder):
         log("[!] %s does not exist! Canceling metadata extraction." % folder)
-        return False, ""
+        summary.append(("Metadata", "could not be extracted"))
+        return False
     path = exif.usable_exiftool(log)
     if not path:
-        return False, ""
+        summary.append(("Metadata", "could not be extracted"))
+        return False
 
-    log("[*] Now extracting metadata from %s" % os.path.abspath(folder))
+    folder = os.path.abspath(folder)
+    csv_path = os.path.abspath(csv_path or os.path.join(folder, exif.CSV_NAME))
+    # The CSV file of an earlier run is not one of the documents
+    leave_out = [exif.CSV_NAME]
+    if os.path.normcase(os.path.realpath(os.path.dirname(csv_path))) == os.path.normcase(os.path.realpath(folder)):
+        leave_out.append(os.path.basename(csv_path))
+
+    log("[*] Now extracting metadata from %s" % folder)
     try:
-        if csv_path:
-            count = exif.extract_all_to_csv(path, folder, csv_path)
-            if count == 0:
-                log("[-] ExifTool found no metadata in %s." % folder)
-                return True, "none found"
-            log("[+] Metadata for %s was written to %s" % (counted(count), csv_path))
-            return True, "all fields of %s, in %s" % (counted(count), csv_path)
-
-        count, values = exif.extract_authors(path, folder)
+        table = exif.read_metadata(path, folder, leave_out)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         log("[!] Metadata extraction failed: %s" % error)
-        return False, ""
+        summary.append(("Metadata", "could not be extracted"))
+        return False
+    if len(table) < 2:
+        log("[-] ExifTool found no metadata in %s." % folder)
+        summary.append(("Metadata", "none found"))
+        return True
+    count, values = len(table) - 1, exif.author_values(table)
+
+    # The file comes first: printing thousands of values takes a while, and Ctrl+C may end it
+    try:
+        exif.write_csv(table, csv_path)
+        saved, closing = True, "[+] All metadata of %s was written to %s" % (counted(count), csv_path)
+    except OSError as error:
+        saved, closing = False, "[!] The metadata could not be written to %s (%s). Use --csv FILE to have it written elsewhere." % (csv_path, error)
+    summary.append(("Metadata", "%s 'Author' and 'Creator' %s" % (len(values) or "no", "value" if len(values) == 1 else "values")))
+    summary.append(("Metadata CSV", csv_path if saved else "could not be written"))
 
     log("[*] ExifTool read %s." % counted(count))
     log()
-    if not values:
-        log("[-] No 'Author' or 'Creator' metadata was found.")
-        return True, "no 'Author' or 'Creator' values"
-    log("[+] Extracted 'Author' and 'Creator' metadata (%s)" % counted(len(values), "value"))
-    log()
-    for value in values:
-        log("    " + value)
-    return True, "%d 'Author' and 'Creator' %s" % (len(values), "value" if len(values) == 1 else "values")
+    try:
+        if values:
+            log("[+] Extracted 'Author' and 'Creator' metadata (%s)" % counted(len(values), "value"))
+            log()
+            for value in values:
+                log("    " + value)
+            log()
+        else:
+            log("[-] No 'Author' or 'Creator' metadata was found.")
+    finally:
+        log(closing)
+    return saved
 
 
 def read_link_list(path):
@@ -822,7 +846,7 @@ def build_parser():
         "are always fetched one at a time)",
     )
     parser.add_argument("--extract", action="store_true", help="extract metadata without asking")
-    parser.add_argument("--csv", metavar="FILE", default="", help="when extracting, write all metadata (not just Author and Creator) to FILE")
+    parser.add_argument("--csv", metavar="FILE", default="", help="where to save the CSV file with all metadata of the files (default: %s in the folder of the files)" % exif.CSV_NAME)
     parser.add_argument(
         "--user-agent", default="",
         help="the User-Agent to send with plain web requests (default: a browser-like one for the search engines "
@@ -897,7 +921,7 @@ def _run(argv):
         return 0 if exif.install_exiftool(log=log) else 1
 
     if args.extract_dir:
-        return 0 if extract_metadata(args.extract_dir, args.csv or None)[0] else 1
+        return 0 if extract_metadata(args.extract_dir, args.csv or None) else 1
 
     if not args.domain and not args.list_in:
         parser.error("the target domain is required: -d targetdomain.com (or a list of links: --list-in FILE)")
@@ -1054,16 +1078,14 @@ def _download_and_extract(args, file_links, archive_copies, file_types, listed, 
 
     if args.extract or ask_yes_no("Would you like to extract metadata from all of the files downloaded now?"):
         try:
-            worked, extracted = extract_metadata(output_dir, args.csv or None)
+            if not extract_metadata(output_dir, args.csv or None, summary):
+                return 1
         except KeyboardInterrupt:
             ctrl_c.unheard()
-            summary.append(("Metadata", "interrupted"))
+            # While the values were being printed everything had been read and saved, and is in the summary
+            if not any(name == "Metadata" for name, _ in summary):
+                summary.append(("Metadata", "interrupted"))
             raise
-        if not worked:
-            summary.append(("Metadata", "could not be extracted"))
-            return 1
-        if extracted:
-            summary.append(("Metadata", extracted))
     else:
         log(
             "[*] No metadata will be extracted at this time. To extract it later run: "

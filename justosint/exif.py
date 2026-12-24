@@ -9,7 +9,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-import json
 import os
 import platform
 import re
@@ -21,6 +20,12 @@ import zipfile
 from .web import FetchError, Fetcher, download
 
 MINIMUM_VERSION = (12, 24)
+
+# The metadata of a folder of files is saved in that folder under this name. No download gets it.
+CSV_NAME = "justOSINT-metadata.csv"
+# Stands between the values of a field that has several (such as the creators of a document), so that they
+# can be told apart. In the CSV file it is a comma and a space, as ExifTool would write it.
+LIST_SEPARATOR = " ~justOSINT~ "
 
 
 def _on_path(name):
@@ -101,23 +106,50 @@ def _run(path, options, folder):
     return completed.stdout
 
 
-def extract_authors(path, folder):
-    """The 'Author' and 'Creator' values of the files in a folder.
+def read_metadata(path, folder, leave_out=()):
+    """Read every metadata field of the files in a folder, in one run of ExifTool. Returns a table: a row
+    of field names (the first is SourceFile), then one row per file. A field that holds several values
+    has LIST_SEPARATOR between them. leave_out names files of the folder that are not to be in the table."""
+    output = _run(path, ["-csv", "-sep", LIST_SEPARATOR, "-q", "-q"], folder).decode("utf-8", errors="replace")
+    # Some metadata fields are far longer than the csv module accepts by default
+    csv.field_size_limit(max(csv.field_size_limit(), 1 << 27))
+    try:
+        # A value can hold a NUL character, which the csv module of older Python versions refuses
+        rows = list(csv.reader(io.StringIO(output.replace("\x00", ""), newline="")))
+    except csv.Error as error:
+        raise ValueError("ExifTool's CSV output could not be read (%s)" % error)
+    rows = [row for row in rows if row]
+    if not rows:
+        return []
+    width = max(len(row) for row in rows)
+    rows = [row + [""] * (width - len(row)) for row in rows]
+    leave_out = {name.casefold() for name in leave_out}
+    kept, left_out = [], []
+    for row in rows[1:]:
+        (left_out if os.path.basename(row[0]).casefold() in leave_out else kept).append(row)
+    if not left_out:
+        return rows
+    # The fields that only these files have go with them
+    columns = [
+        number for number in range(len(rows[0]))
+        if any(row[number] for row in kept) or not any(row[number] for row in left_out)
+    ]
+    return [[row[number] for number in columns] for row in [rows[0]] + kept]
 
-    Returns (number of files read, sorted list of distinct values).
-    """
-    output = _run(path, ["-j", "-q", "-q", "-Author", "-Creator"], folder).decode("utf-8", errors="replace").strip()
-    records = json.loads(output) if output else []
+
+def author_values(table):
+    """The distinct 'Author' and 'Creator' values in a table of read_metadata, sorted."""
     values = set()
-    for record in records:
-        for tag in ("Author", "Creator"):
-            value = record.get(tag)
-            for item in value if isinstance(value, list) else [value]:
+    for number, field in enumerate(table[0] if table else []):
+        if field.lower() not in ("author", "creator"):
+            continue
+        for row in table[1:]:
+            for item in row[number].split(LIST_SEPARATOR):
                 # One value, one line: a value with line breaks could pass for lines of this program's output
-                text = "" if item is None else " ".join(str(item).split())
-                if text:
-                    values.add(text)
-    return len(records), sorted(values, key=lambda text: (text.lower(), text))
+                item = " ".join(item.split())
+                if item:
+                    values.add(item)
+    return sorted(values, key=lambda text: (text.lower(), text))
 
 
 _NUMBER = re.compile(r"[+-]?[0-9]+(?:[.,][0-9]+)?")
@@ -138,22 +170,14 @@ def inert_cell(cell):
     return _INNER_START.sub("'", cell)
 
 
-def extract_all_to_csv(path, folder, csv_path):
-    """Write every metadata field of the files in a folder to a CSV file. Returns the number of files."""
-    output = _run(path, ["-csv", "-q", "-q"], folder).decode("utf-8", errors="replace")
-    # Some metadata fields are far longer than the csv module accepts by default
-    csv.field_size_limit(max(csv.field_size_limit(), 1 << 27))
-    try:
-        # A value can hold a NUL character, which the csv module of older Python versions refuses
-        rows = list(csv.reader(io.StringIO(output.replace("\x00", ""), newline="")))
-    except csv.Error as error:
-        raise ValueError("ExifTool's CSV output could not be read (%s)" % error)
-    if len(rows) < 2:
-        return 0
+def write_csv(table, csv_path):
+    """Write a table of read_metadata to a CSV file. Raises OSError if that is not possible."""
+    # Put together first and written in one go, so that Ctrl+C is unlikely to leave half a file
+    content = io.StringIO(newline="")
+    csv.writer(content).writerows([inert_cell(cell.replace(LIST_SEPARATOR, ", ")) for cell in row] for row in table)
     # The byte-order mark makes spreadsheet programs read the file as UTF-8
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as target:
-        csv.writer(target).writerows([inert_cell(cell) for cell in row] for row in rows)
-    return len(rows) - 1
+        target.write(content.getvalue())
 
 
 def install_exiftool(destination=None, log=print):

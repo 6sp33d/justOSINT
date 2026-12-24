@@ -75,12 +75,15 @@ The start and the end of a run look like this:
     Microsoft Office Word
     Microsoft Word 2016
 
+[+] All metadata of 5 files was written to /home/you/targetdomain.com-files/justOSINT-metadata.csv
+
 [*] Summary for targetdomain.com
     Files found      : 5
     Link list        : targetdomain.com-links.txt
     Files downloaded : 5
     Saved to         : /home/you/targetdomain.com-files
     Metadata         : 8 'Author' and 'Creator' values
+    Metadata CSV     : /home/you/targetdomain.com-files/justOSINT-metadata.csv
 
     Files by type
         pdf   3
@@ -99,7 +102,7 @@ Lines are marked `[*]` for what is being done, `[+]` for something found, `[-]` 
 
 Every run that searches, or reads a list of links, ends with this summary, made to fit in one screenshot. That includes a run that finds nothing or downloads nothing and, in the Python version, a run that is stopped with Ctrl+C.
 
-- The rows at the top say what was done. A step that was asked for and did not work is named as well, for example `Link list : could not be written` or `Metadata : could not be extracted`.
+- The rows at the top say what was done. A step that was asked for and did not work is named as well, for example `Link list : could not be written`, `Metadata : could not be extracted` or `Metadata CSV : could not be written`.
 - **Files by type** lists every file type that was asked for, with the number of files found. A file counts as the type it is saved as. With `--list-in` (`-TargetFileList`), links that would not be saved as one of these types are counted in a last row, `other`.
 - **Files by source** says how many different files each source gave. Two sources often know the same file, so these numbers can add up to more than the total; the summary says so when they do. A source that did not get through carries a remark:
 
@@ -165,7 +168,7 @@ The route Google itself offers for searching its index by program is Agent Searc
 
 - A downloaded file is saved under the last part of its address, and a name with an ending always ends in one of the file types that were asked for. The site cannot choose another ending: `setup.exe?doc=.pdf` is saved as `setup.exe.pdf`, `get.php?file=report.pdf` as `get.php.pdf`, and a name whose ending is no wanted type gets `.download` added. A name without any ending is kept as it is. The wanted types are those of `-t` (`-FileTypes`) in the same run, also with `--list-in` (`-TargetFileList`): to download a list of `.odt` files under their own names, pass `-t odt`.
 - Target servers often have expired or self-signed certificates, so certificate errors are ignored while files are downloaded from them (and only then). Copies fetched from the Internet Archive are checked as usual.
-- By default only the 'Author' and 'Creator' fields are shown, as these commonly hold usernames and software titles. `--csv FILE` (`-ExtractAllToCsv`) writes all metadata of all files to a CSV instead.
+- The 'Author' and 'Creator' values are shown on the screen, as these commonly hold usernames and software titles. The Python version also saves all metadata of all files, one row per file, in `justOSINT-metadata.csv` in the folder of the files (`--csv FILE` saves it elsewhere). Extracting again from the same folder replaces that file. The PowerShell version writes a CSV only with `-ExtractAllToCsv FILE`, and then shows no values.
 - The values in that CSV come straight from the target's documents, and a spreadsheet program runs a cell that starts with `=`, `+`, `-` or `@` as a formula. justOSINT therefore puts an apostrophe in front of such a cell, which makes it plain text (plain numbers such as `-5` are left as they are). It does the same inside a value after a semicolon, a tab or a line break, because some spreadsheet programs start a new cell there.
 - The Python version does not keep a download that the server cuts off (the Internet Archive's copy is tried instead), downloads no file larger than 2 GB, and gives no download longer than 30 minutes.
 - The Python version downloads 8 files at a time (`--threads N` sets another number, up to 32), and prints a line with a count as each one ends. The copies from the Internet Archive are fetched one at a time and at most one a second, the pace its staff agreed with the makers of the [wayback](https://wayback.readthedocs.io/en/latest/release-history.html) library; if the Archive answers that there are too many requests (HTTP 429), justOSINT waits a minute and fetches its copies more slowly. A run in which most files have to come from the Archive is therefore still slow. The PowerShell version downloads one file at a time.
@@ -191,7 +194,7 @@ justOSINT looks for ExifTool next to `justOSINT.ps1` and on the PATH. It does no
 --download            download the files without asking
 --threads N           how many files to download at the same time (default: 8)
 --extract             extract metadata without asking
---csv FILE            when extracting, write all metadata (not just Author and Creator) to FILE
+--csv FILE            where to save the CSV with all metadata (default: justOSINT-metadata.csv in the folder of the files)
 --user-agent          the User-Agent to send with plain web requests
 --max-pages           the most result pages to read per search (default: 5)
 --delay               seconds to wait between two requests to the same search engine (default: 2)
@@ -209,7 +212,7 @@ Good to know:
 - Unless `--user-agent` says otherwise, the Internet Archive is told that the requests come from justOSINT (`justOSINT/1.0.0`); the search engines and the target site are sent a browser-like User-Agent, as in the PowerShell version.
 - Ctrl+C during the search stops the run but keeps what was found: the links are written to the `--list-out` file, or printed if there is none, and can be downloaded later with `--list-in`. Ctrl+C during the downloads keeps the files that were saved by then. Either way the run still ends with the summary. Ctrl+C is not listened to while what was found is put together and written to the file, nor once the summary has begun, so a second press right after the first costs nothing; while a list of links is being printed on the screen, it ends that list. When the output goes through a pipe to a program that ends first (`| tee run.log`, which the same Ctrl+C ends, or `| head`), the run stops as after Ctrl+C and still writes the `--list-out` file.
 - Without a terminal (for example in a scheduled job) nothing can be asked: use `--download` and `--extract`, and a question of the browser search is answered in the way that lets the run carry on.
-- The exit code is 0 when the run finished (also when it found nothing, or when a search engine or the browser could not be used); 1 when the input was not usable, the output folder or link list could not be written, nothing could be downloaded, or the metadata could not be extracted; 2 for a wrong option; 130 after Ctrl+C.
+- The exit code is 0 when the run finished (also when it found nothing, or when a search engine or the browser could not be used); 1 when the input was not usable, the output folder, link list or metadata CSV could not be written, nothing could be downloaded, or the metadata could not be extracted; 2 for a wrong option; 130 after Ctrl+C.
 
 ## PowerShell version
 
