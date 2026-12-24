@@ -102,7 +102,7 @@ Lines are marked `[*]` for what is being done, `[+]` for something found, `[-]` 
 
 Every run that searches, or reads a list of links, ends with this summary, made to fit in one screenshot. That includes a run that finds nothing or downloads nothing and, in the Python version, a run that is stopped with Ctrl+C.
 
-- The rows at the top say what was done. A step that was asked for and did not work is named as well, for example `Link list : could not be written`, `Metadata : could not be extracted` or `Metadata CSV : could not be written`.
+- The rows at the top say what was done. A step that was asked for and did not work is named as well, for example `Link list : could not be written`, `Metadata : could not be extracted` or, in the Python version, `Metadata CSV : could not be written`.
 - **Files by type** lists every file type that was asked for, with the number of files found. A file counts as the type it is saved as. With `--list-in` (`-TargetFileList`), links that would not be saved as one of these types are counted in a last row, `other`.
 - **Files by source** says how many different files each source gave. Two sources often know the same file, so these numbers can add up to more than the total; the summary says so when they do. A source that did not get through carries a remark:
 
@@ -234,7 +234,7 @@ PS C:\> Invoke-JustOSINT -TargetDomain targetdomain.com -MaxSearchPages 2 -Extra
 PS C:\> ExtractMetadata -OutputDir .\2026-11-18-144953\ -ExtractAllToCsv all-target-metadata.csv
 ```
 
-The PowerShell version asks the Internet Archive, Bing and DuckDuckGo with plain web requests. It does not search Google and has no browser search. `Invoke-JustOSINT` ends with the same summary as the Python version, except when it is stopped with Ctrl+C: PowerShell then ends the function at once and prints nothing more.
+The PowerShell version asks the Internet Archive, Bing and DuckDuckGo with plain web requests. It does not search Google and has no browser search. `Invoke-JustOSINT` ends with the same summary as the Python version, but without the row `Metadata CSV`: with `-ExtractAllToCsv` the row `Metadata` names the file. It has no summary when it is stopped with Ctrl+C: PowerShell then ends the function at once and prints nothing more.
 
 ```
 TargetDomain        - The target domain to search for files.

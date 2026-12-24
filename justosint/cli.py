@@ -685,6 +685,11 @@ def download_files(file_links, output_dir, user_agent=None, archive_copies=None,
     return downloaded, failed, interrupted
 
 
+def _what(error):
+    """The text of an error, or its kind if it has none."""
+    return str(error) or error.__class__.__name__
+
+
 def extract_metadata(folder, csv_path=None, summary=None):
     """Read the metadata of the files in a folder with ExifTool: print the 'Author' and 'Creator' values,
     and save every field in a CSV file (csv_path, or exif.CSV_NAME in the folder).
@@ -703,32 +708,45 @@ def extract_metadata(folder, csv_path=None, summary=None):
         return False
 
     folder = os.path.abspath(folder)
-    csv_path = os.path.abspath(csv_path or os.path.join(folder, exif.CSV_NAME))
+    # Joined, not tidied up: "link/../x.csv" is where the system says it is, and "x/" is no file
+    csv_path = os.path.join(os.getcwd(), csv_path or os.path.join(folder, exif.CSV_NAME))
     # The CSV file of an earlier run is not one of the documents
     leave_out = [exif.CSV_NAME]
     if os.path.normcase(os.path.realpath(os.path.dirname(csv_path))) == os.path.normcase(os.path.realpath(folder)):
         leave_out.append(os.path.basename(csv_path))
 
     log("[*] Now extracting metadata from %s" % folder)
+    problem = None
     try:
-        table = exif.read_metadata(path, folder, leave_out)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        log("[!] Metadata extraction failed: %s" % error)
+        try:
+            records = exif.read_metadata(path, folder, leave_out)
+        except (ValueError, MemoryError) as error:
+            # One document can hold more than there is memory for. It must not hide who wrote the others.
+            problem = _what(error)
+        if problem:
+            records = exif.read_metadata(path, folder, leave_out, exif.AUTHOR_FIELDS)
+    except (OSError, ValueError, MemoryError, subprocess.SubprocessError) as error:
+        log("[!] Metadata extraction failed: %s" % (problem or _what(error)))
         summary.append(("Metadata", "could not be extracted"))
         return False
-    if len(table) < 2:
+    if not records:
         log("[-] ExifTool found no metadata in %s." % folder)
         summary.append(("Metadata", "none found"))
         return True
-    count, values = len(table) - 1, exif.author_values(table)
+    count, values = len(records), exif.author_values(records)
 
     # The file comes first: printing thousands of values takes a while, and Ctrl+C may end it
-    try:
-        exif.write_csv(table, csv_path)
-        saved, closing = True, "[+] All metadata of %s was written to %s" % (counted(count), csv_path)
-    except OSError as error:
-        saved, closing = False, "[!] The metadata could not be written to %s (%s). Use --csv FILE to have it written elsewhere." % (csv_path, error)
-    summary.append(("Metadata", "%s 'Author' and 'Creator' %s" % (len(values) or "no", "value" if len(values) == 1 else "values")))
+    saved = False
+    if problem:
+        closing = "[!] Only the values above could be read, so no CSV file was written: %s" % problem
+    else:
+        try:
+            exif.write_csv(records, csv_path)
+            saved, closing = True, "[+] All metadata of %s was written to %s" % (counted(count), csv_path)
+        except (OSError, MemoryError) as error:
+            closing = "[!] The metadata could not be written to %s (%s). Use --csv FILE to have it written elsewhere." % (csv_path, _what(error))
+    found = "%d 'Author' and 'Creator' %s" % (len(values), "value" if len(values) == 1 else "values")
+    summary.append(("Metadata", found if values else "no 'Author' or 'Creator' values"))
     summary.append(("Metadata CSV", csv_path if saved else "could not be written"))
 
     log("[*] ExifTool read %s." % counted(count))

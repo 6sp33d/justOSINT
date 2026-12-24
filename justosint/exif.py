@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import os
 import platform
 import re
@@ -23,9 +24,8 @@ MINIMUM_VERSION = (12, 24)
 
 # The metadata of a folder of files is saved in that folder under this name. No download gets it.
 CSV_NAME = "justOSINT-metadata.csv"
-# Stands between the values of a field that has several (such as the creators of a document), so that they
-# can be told apart. In the CSV file it is a comma and a space, as ExifTool would write it.
-LIST_SEPARATOR = " ~justOSINT~ "
+# The fields whose values are shown on the screen
+AUTHOR_FIELDS = ("Author", "Creator")
 
 
 def _on_path(name):
@@ -103,52 +103,46 @@ def _run(path, options, folder):
         stderr=subprocess.PIPE,
         timeout=3600,
     )
+    # ExifTool also ends with 1 when it could not read one of the files, but then it prints something
+    if completed.returncode < 0 or (completed.returncode and not completed.stdout.strip()):
+        said = " ".join(completed.stderr.decode("utf-8", errors="replace").split())
+        raise ValueError("ExifTool ended early (%s)" % (said[:200] or "exit code %d" % completed.returncode))
     return completed.stdout
 
 
-def read_metadata(path, folder, leave_out=()):
-    """Read every metadata field of the files in a folder, in one run of ExifTool. Returns a table: a row
-    of field names (the first is SourceFile), then one row per file. A field that holds several values
-    has LIST_SEPARATOR between them. leave_out names files of the folder that are not to be in the table."""
-    output = _run(path, ["-csv", "-sep", LIST_SEPARATOR, "-q", "-q"], folder).decode("utf-8", errors="replace")
-    # Some metadata fields are far longer than the csv module accepts by default
-    csv.field_size_limit(max(csv.field_size_limit(), 1 << 27))
-    try:
-        # A value can hold a NUL character, which the csv module of older Python versions refuses
-        rows = list(csv.reader(io.StringIO(output.replace("\x00", ""), newline="")))
-    except csv.Error as error:
-        raise ValueError("ExifTool's CSV output could not be read (%s)" % error)
-    rows = [row for row in rows if row]
-    if not rows:
-        return []
-    width = max(len(row) for row in rows)
-    rows = [row + [""] * (width - len(row)) for row in rows]
-    leave_out = {name.casefold() for name in leave_out}
-    kept, left_out = [], []
-    for row in rows[1:]:
-        (left_out if os.path.basename(row[0]).casefold() in leave_out else kept).append(row)
-    if not left_out:
-        return rows
-    # The fields that only these files have go with them
-    columns = [
-        number for number in range(len(rows[0]))
-        if any(row[number] for row in kept) or not any(row[number] for row in left_out)
-    ]
-    return [[row[number] for number in columns] for row in [rows[0]] + kept]
+def read_metadata(path, folder, leave_out=(), fields=()):
+    """Read the metadata of the files in a folder, in one run of ExifTool: every field, or those named in
+    fields. Returns a dictionary per file: {field name: text, or a list of texts}. The first field is
+    SourceFile. leave_out names files of the folder that are not wanted.
+
+    ExifTool's JSON is read, not its CSV: that has one column for "Creator" and a document's own "CREATOR",
+    and keeps the last of the two."""
+    output = _run(path, ["-j", "-q", "-q"] + ["-" + field for field in fields], folder).decode("utf-8", errors="replace").strip()
+    # Numbers are kept the way they are written: a version 1.10 is not 1.1
+    records = json.loads(output, parse_int=str, parse_float=str) if output else []
+    leave_out = {os.path.normcase(name) for name in leave_out}
+    return [record for record in records if os.path.normcase(os.path.basename(record["SourceFile"])) not in leave_out]
 
 
-def author_values(table):
-    """The distinct 'Author' and 'Creator' values in a table of read_metadata, sorted."""
+def _texts(value):
+    """The value of a field as a list of texts."""
+    if isinstance(value, bool):
+        return ["true" if value else "false"]
+    if isinstance(value, list):
+        return [text for item in value for text in _texts(item)]
+    return ["" if value is None else str(value)]
+
+
+def author_values(records):
+    """The distinct 'Author' and 'Creator' values in what read_metadata returned, sorted."""
     values = set()
-    for number, field in enumerate(table[0] if table else []):
-        if field.lower() not in ("author", "creator"):
-            continue
-        for row in table[1:]:
-            for item in row[number].split(LIST_SEPARATOR):
+    for record in records:
+        for field in AUTHOR_FIELDS:
+            for text in _texts(record.get(field)):
                 # One value, one line: a value with line breaks could pass for lines of this program's output
-                item = " ".join(item.split())
-                if item:
-                    values.add(item)
+                text = " ".join(text.split())
+                if text:
+                    values.add(text)
     return sorted(values, key=lambda text: (text.lower(), text))
 
 
@@ -170,13 +164,18 @@ def inert_cell(cell):
     return _INNER_START.sub("'", cell)
 
 
-def write_csv(table, csv_path):
-    """Write a table of read_metadata to a CSV file. Raises OSError if that is not possible."""
+def write_csv(records, csv_path):
+    """Write what read_metadata returned to a CSV file: a column for each field, a row for each file.
+    Raises OSError if that is not possible."""
+    fields = list(dict.fromkeys(field for record in records for field in record))
     # Put together first and written in one go, so that Ctrl+C is unlikely to leave half a file
     content = io.StringIO(newline="")
-    csv.writer(content).writerows([inert_cell(cell.replace(LIST_SEPARATOR, ", ")) for cell in row] for row in table)
+    writer = csv.writer(content)
+    writer.writerow([inert_cell(field) for field in fields])
+    for record in records:
+        writer.writerow([inert_cell(", ".join(_texts(record[field]))) if field in record else "" for field in fields])
     # The byte-order mark makes spreadsheet programs read the file as UTF-8
-    with open(csv_path, "w", encoding="utf-8-sig", newline="") as target:
+    with open(csv_path, "w", encoding="utf-8-sig", errors="replace", newline="") as target:
         target.write(content.getvalue())
 
 
